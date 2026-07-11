@@ -66,6 +66,8 @@ SCRIPT = r"""
       padding: 5px 10px; text-decoration: none;
     }
     .outliers-launcher a:hover { filter: brightness(0.97); text-decoration: underline; }
+    .outliers-chart { margin: 0.55rem 0 0; }
+    .outliers-chart svg { background: #fff; border: 1px solid #eee; border-radius: 3px; }
   `;
   document.head.appendChild(style);
 
@@ -171,8 +173,8 @@ SCRIPT = r"""
     if (cacheFor === parent && cache) return {parent, ...cache};
     const {columns, rows} = await fetchSample(parent, 500);
     const numeric = columns.map((_, i) => isNumericLike(rows, i));
-    cache = {columns, numeric}; cacheFor = parent;
-    return {parent, columns, numeric};
+    cache = {columns, numeric, rows}; cacheFor = parent;
+    return {parent, columns, numeric, rows};
   };
 
   const numGuard = (col, prefix) => {
@@ -335,6 +337,119 @@ order by severity desc`;
     return Z(col, param);
   };
 
+  // ---- chart: self-contained SVG box plot + jittered strip (no libraries) ----
+  // A box plot is the native picture of the IQR method, so the chart always
+  // uses quartile stats. For MAD / z-score selections it falls back to IQR 1.5x
+  // fences (labelled as such); log10-IQR keeps its back-transformed fences.
+  const chartMethodFor = (sel) => (/^(iqr|logiqr):/.test(sel) ? sel : "iqr:1.5");
+
+  const fetchJson = async (sql) => {
+    const res = await fetch(jsonUrl(sql), {
+      credentials: "same-origin", headers: {Accept: "application/json"},
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error((data && data.error) || "Query failed");
+    return data;
+  };
+
+  const fetchChartData = async (parent, col, methodValue) => {
+    const method = chartMethodFor(methodValue);
+    const {ctes, statsSelect} = buildMethod(col, method);
+    const statsData = await fetchJson(wrapCTE(parent, ctes, statsSelect));
+    const s = {};
+    (statsData.columns || []).forEach((name, i) => { s[name] = statsData.rows[0][i]; });
+    // bulk strip points come from the cached sample; explicit outliers are
+    // fetched (they may lie outside the sample) and ranked by extremeness.
+    const {columns, rows} = await ensureColumns();
+    const idx = columns.indexOf(col);
+    const bulk = rows.map((r) => Number(r[idx])).filter(Number.isFinite);
+    const c = quoteIdent(col);
+    const outSql = wrap(parent,
+      `select cast(${c} as real) as v from base where ${numGuard(col)} ` +
+      `and (cast(${c} as real) < ${s.lower_fence} or cast(${c} as real) > ${s.upper_fence}) ` +
+      `order by abs(cast(${c} as real) - ${s.median}) desc limit 300`);
+    const outData = await fetchJson(outSql);
+    const outliers = (outData.rows || []).map((r) => Number(r[0])).filter(Number.isFinite);
+    return {col, method, stats: s, bulk, outliers, forceLog: method.startsWith("logiqr")};
+  };
+
+  const fmtNum = (v) => {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+    v = Number(v);
+    const a = Math.abs(v);
+    if (a !== 0 && (a >= 100000 || a < 0.001)) return v.toExponential(1);
+    if (a >= 1000) return Math.round(v).toLocaleString();
+    return String(Math.round(v * 100) / 100);
+  };
+  const logTicks = (dmin, dmax) => {
+    const ticks = [];
+    for (let e = Math.ceil(Math.log10(dmin)); e <= Math.floor(Math.log10(dmax)); e++) {
+      ticks.push(Math.pow(10, e));
+    }
+    return ticks.length ? ticks : [dmin, dmax];
+  };
+
+  const renderChart = (container, data, log) => {
+    const s = data.stats;
+    const min = Number(s.min), max = Number(s.max);
+    const q1 = Number(s.q1), med = Number(s.median), q3 = Number(s.q3);
+    const lo = Number(s.lower_fence), hi = Number(s.upper_fence);
+    const canLog = min > 0;
+    const useLog = log && canLog;
+
+    const W = 540, H = 168, M = {l: 12, r: 14};
+    const plotW = W - M.l - M.r;
+    const boxY = 30, boxH = 26, cy = boxY + boxH / 2;
+    const stripY = boxY + boxH + 10, stripH = 46;
+    let dmin = min, dmax = max;
+    if (dmin === dmax) { dmin -= 0.5; dmax += 0.5; }
+    const tr = (v) => (useLog ? Math.log10(v) : v);
+    const a = tr(dmin), b = tr(dmax), span = (b - a) || 1;
+    const clamp = (v) => Math.min(Math.max(v, dmin), dmax);
+    const X = (v) => M.l + (tr(clamp(v)) - a) / span * plotW;
+
+    const wl = Math.max(lo, min), wh = Math.min(hi, max);
+    const p = [];
+    p.push(`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" style="max-width:100%;font:11px sans-serif">`);
+    p.push(`<text x="${M.l}" y="15" font-weight="bold">${data.col} — box &amp; strip (${data.method}${useLog ? ", log10" : ""})</text>`);
+    p.push(`<text x="${W - M.r}" y="15" text-anchor="end" fill="#555">n=${s.n} · outliers=${s.outliers} (${s.outlier_pct}%)</text>`);
+    // fences (dashed)
+    [lo, hi].forEach((f) => {
+      if (useLog && f <= 0) return;
+      const x = X(f);
+      p.push(`<line x1="${x}" y1="${boxY - 4}" x2="${x}" y2="${stripY + stripH}" stroke="#e0208a" stroke-dasharray="3 3" stroke-width="1" opacity="0.55"/>`);
+    });
+    // whiskers + caps
+    p.push(`<line x1="${X(wl)}" y1="${cy}" x2="${X(wh)}" y2="${cy}" stroke="#555"/>`);
+    [wl, wh].forEach((w) => p.push(`<line x1="${X(w)}" y1="${boxY + 3}" x2="${X(w)}" y2="${boxY + boxH - 3}" stroke="#555"/>`));
+    // box + median
+    p.push(`<rect x="${X(q1)}" y="${boxY}" width="${Math.max(1, X(q3) - X(q1))}" height="${boxH}" fill="#cfe0f7" stroke="#37629e"/>`);
+    p.push(`<line x1="${X(med)}" y1="${boxY}" x2="${X(med)}" y2="${boxY + boxH}" stroke="#37629e" stroke-width="2"/>`);
+    // strip points (jittered)
+    const drawPt = (v) => {
+      if (useLog && v <= 0) return;
+      const x = X(v).toFixed(1);
+      const y = (stripY + 4 + Math.random() * (stripH - 8)).toFixed(1);
+      const out = v < lo || v > hi;
+      p.push(`<circle cx="${x}" cy="${y}" r="${out ? 2.4 : 2}" fill="${out ? "#d9480f" : "#8aa0bd"}" opacity="${out ? 0.85 : 0.5}"/>`);
+    };
+    data.bulk.forEach(drawPt);
+    data.outliers.forEach(drawPt);
+    // axis
+    const axisY = stripY + stripH + 6;
+    p.push(`<line x1="${M.l}" y1="${axisY}" x2="${W - M.r}" y2="${axisY}" stroke="#bbb"/>`);
+    (useLog ? logTicks(dmin, dmax) : [dmin, (dmin + dmax) / 2, dmax]).forEach((tk) => {
+      const x = X(tk);
+      p.push(`<line x1="${x}" y1="${axisY}" x2="${x}" y2="${axisY + 4}" stroke="#bbb"/>`);
+      p.push(`<text x="${x}" y="${axisY + 15}" text-anchor="middle" fill="#555">${fmtNum(tk)}</text>`);
+    });
+    p.push(`</svg>`);
+    if (log && !canLog) {
+      p.push(`<div style="font-size:0.8rem;color:#a00">Log scale unavailable (values &le; 0).</div>`);
+    }
+    container.innerHTML = p.join("");
+  };
+
   // ---- UI ----
   const box = document.createElement("div");
   box.className = "outliers-box";
@@ -385,8 +500,22 @@ order by severity desc`;
   message.className = "outliers-message";
   const say = (t) => { message.textContent = t; };
 
+  // Chart controls + container (second row).
+  const chartRow = document.createElement("div");
+  chartRow.className = "outliers-row";
+  const chartBtn = document.createElement("button");
+  chartBtn.type = "button"; chartBtn.className = "secondary"; chartBtn.textContent = "Show chart";
+  const logLabel = document.createElement("label");
+  logLabel.style.fontWeight = "normal"; logLabel.style.fontSize = "0.85rem";
+  const logToggle = document.createElement("input");
+  logToggle.type = "checkbox";
+  logLabel.append(logToggle, document.createTextNode(" log scale"));
+  chartRow.append(chartBtn, logLabel);
+  const chartBox = document.createElement("div");
+  chartBox.className = "outliers-chart";
+
   row.append(label, colSelect, methodSelect, statsBtn, rowsBtn, scanBtn);
-  box.append(row, message);
+  box.append(row, chartRow, message, chartBox);
   const controls = sqlForm.querySelector("p:last-of-type") || sqlForm;
   controls.insertAdjacentElement("afterend", box);
 
@@ -454,6 +583,24 @@ order by severity desc`;
   };
   statsBtn.addEventListener("click", () => run(false));
   rowsBtn.addEventListener("click", () => run(true));
+
+  let lastChart = null;
+  chartBtn.addEventListener("click", async () => {
+    const parent = currentParent();
+    if (!parent) { say("The SQL editor is empty."); return; }
+    if (!colSelect.value) { await loadColumns(true); say("Pick a numeric column, then Show chart."); return; }
+    say("Building chart…");
+    chartBtn.disabled = true;
+    try {
+      lastChart = await fetchChartData(parent, colSelect.value, methodSelect.value);
+      if (lastChart.forceLog) logToggle.checked = true;
+      renderChart(chartBox, lastChart, logToggle.checked);
+      say(`Chart for ${lastChart.col} (${lastChart.method}). Toggle log scale as needed.`);
+    } catch (e) { say(e.message); } finally { chartBtn.disabled = false; }
+  });
+  logToggle.addEventListener("change", () => {
+    if (lastChart) renderChart(chartBox, lastChart, logToggle.checked);
+  });
 
   scanBtn.addEventListener("click", async () => {
     say("Reading columns and inferring types…");

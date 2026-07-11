@@ -29,6 +29,15 @@ class ScriptTests(unittest.TestCase):
     def test_script_has_table_launcher(self):
         self.assertIn("Analyse this table for outliers", SCRIPT)
 
+    def test_has_box_and_strip_chart(self):
+        # self-contained SVG chart with a log-scale toggle, no external library
+        self.assertIn("renderChart", SCRIPT)
+        self.assertIn("Show chart", SCRIPT)
+        self.assertIn("log scale", SCRIPT)
+        self.assertIn("<svg", SCRIPT)
+        self.assertNotIn("vega", SCRIPT.lower())
+        self.assertNotIn("cdn", SCRIPT.lower())
+
     def test_column_dropdown_prepopulates(self):
         # loaded on page open (not only on click) and rebound to CodeMirror so
         # it refreshes as the query changes
