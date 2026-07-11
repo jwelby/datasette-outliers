@@ -124,6 +124,11 @@ heavy-tailed columns: on a raw axis a single extreme value (such as the
 whereas on a log axis the box and the tail of outliers both become legible. The
 log-IQR method turns the toggle on automatically.
 
+Each outlier point is interactive: **hover** to see a tooltip with the record's
+label and id (auto-detected from the query's columns), the value, and its score;
+**click** to open a Datasette query isolating that record so you can see it in
+full context.
+
 The box is always quartile-based (that is what a box plot is). For the IQR and
 log-IQR methods it draws the selected fences; for MAD and z-score it falls back
 to IQR 1.5× fences, noted in the chart title.
@@ -159,5 +164,7 @@ though later steps reference it repeatedly.
 - **Table names with unusual characters** in the launcher link rely on simple
   URL decoding and may need the SQL written by hand.
 - **The chart's strip** uses the first 500 sampled rows (plus the fetched
-  outliers), not a uniform random sample, and has no hover to identify
-  individual points — use **Show outlier rows** to see which records they are.
+  outliers), not a uniform random sample. The tooltip/click-through pick an id
+  and label column heuristically (names matching `id`/`_id`/`lsid` and
+  `label`/`name`/`title`); if the query has no such columns the tooltip falls
+  back to the value and score alone.

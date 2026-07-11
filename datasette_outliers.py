@@ -66,8 +66,17 @@ SCRIPT = r"""
       padding: 5px 10px; text-decoration: none;
     }
     .outliers-launcher a:hover { filter: brightness(0.97); text-decoration: underline; }
-    .outliers-chart { margin: 0.55rem 0 0; }
+    .outliers-chart { margin: 0.55rem 0 0; position: relative; }
     .outliers-chart svg { background: #fff; border: 1px solid #eee; border-radius: 3px; }
+    .outliers-chart .ol-pt { cursor: pointer; }
+    .outliers-chart .ol-pt:hover { stroke: #222; stroke-width: 1; }
+    .outliers-tip {
+      position: absolute; z-index: 30; pointer-events: none; white-space: pre-line;
+      background: #222; color: #fff; font-size: 0.78rem; line-height: 1.35;
+      padding: 4px 7px; border-radius: 3px; max-width: 24rem;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+    }
+    .outliers-tip[hidden] { display: none; }
   `;
   document.head.appendChild(style);
 
@@ -354,25 +363,55 @@ order by severity desc`;
 
   const fetchChartData = async (parent, col, methodValue) => {
     const method = chartMethodFor(methodValue);
-    const {ctes, statsSelect} = buildMethod(col, method);
+    const {ctes, statsSelect, rowsSelect} = buildMethod(col, method);
     const statsData = await fetchJson(wrapCTE(parent, ctes, statsSelect));
     const s = {};
     (statsData.columns || []).forEach((name, i) => { s[name] = statsData.rows[0][i]; });
-    // bulk strip points come from the cached sample; explicit outliers are
-    // fetched (they may lie outside the sample) and ranked by extremeness.
-    const {columns, rows} = await ensureColumns();
-    const idx = columns.indexOf(col);
-    const bulk = rows.map((r) => Number(r[idx])).filter(Number.isFinite);
-    const c = quoteIdent(col);
-    const outSql = wrap(parent,
-      `select cast(${c} as real) as v from base where ${numGuard(col)} ` +
-      `and (cast(${c} as real) < ${s.lower_fence} or cast(${c} as real) > ${s.upper_fence}) ` +
-      `order by abs(cast(${c} as real) - ${s.median}) desc limit 300`);
-    const outData = await fetchJson(outSql);
-    const outliers = (outData.rows || []).map((r) => Number(r[0])).filter(Number.isFinite);
+
+    // bulk strip points (inliers) come from the cached sample
+    const {columns, numeric, rows} = await ensureColumns();
+    const vSample = columns.indexOf(col);
+    const bulk = rows.map((r) => Number(r[vSample])).filter(Number.isFinite);
+
+    // pick id / label columns for the tooltip and click-through
+    const textCols = columns.filter((_, i) => !numeric[i]);
+    const idCol = columns.find((c) => /(^id$)|(_id$)/i.test(c))
+      || columns.find((c) => /lsid$/i.test(c)) || null;
+    const labelCol = textCols.find((c) => /(label|name|title)/i.test(c))
+      || textCols.find((c) => c !== idCol) || null;
+
+    // full outlier rows (base.* + fences + score), most-extreme first
+    const outData = await fetchJson(wrapCTE(parent, ctes, rowsSelect));
+    const rc = outData.columns || [];
+    const vIdx = rc.indexOf(col);
+    const scoreName = rc.find((c) =>
+      /^(iqrs_beyond_fence|log_iqrs_beyond_fence|z_score|modified_z)$/.test(c));
+    const sIdx = scoreName ? rc.indexOf(scoreName) : rc.length - 1;
+    const idIdx = idCol ? rc.indexOf(idCol) : -1;
+    const lblIdx = labelCol ? rc.indexOf(labelCol) : -1;
+
+    const outliers = (outData.rows || []).map((r) => {
+      const value = Number(r[vIdx]);
+      const tip = [];
+      if (lblIdx >= 0 && r[lblIdx] != null) tip.push(String(r[lblIdx]));
+      if (idIdx >= 0 && r[idIdx] != null) tip.push(`${idCol}: ${r[idIdx]}`);
+      tip.push(`${col} = ${fmtNum(value)}`);
+      if (scoreName) tip.push(`${scoreName}: ${fmtNum(r[sIdx])}`);
+      // click-through: open a Datasette query isolating this record
+      const useId = idIdx >= 0 && r[idIdx] != null;
+      const raw = useId ? r[idIdx] : value;
+      const lit = typeof raw === "number" ? raw : `'${String(raw).replaceAll("'", "''")}'`;
+      const sql = `select * from (\n${parent}\n)\nwhere ${quoteIdent(useId ? idCol : col)} = ${lit}`;
+      const href = databasePath + "?sql=" + encodeURIComponent(sql);
+      return {value, tip: tip.join("\n"), href};
+    }).filter((o) => Number.isFinite(o.value));
+
     return {col, method, stats: s, bulk, outliers, forceLog: method.startsWith("logiqr")};
   };
 
+  const escapeAttr = (s) => String(s)
+    .replace(/&/g, "&amp;").replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "&#10;");
   const fmtNum = (v) => {
     if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
     v = Number(v);
@@ -425,16 +464,17 @@ order by severity desc`;
     // box + median
     p.push(`<rect x="${X(q1)}" y="${boxY}" width="${Math.max(1, X(q3) - X(q1))}" height="${boxH}" fill="#cfe0f7" stroke="#37629e"/>`);
     p.push(`<line x1="${X(med)}" y1="${boxY}" x2="${X(med)}" y2="${boxY + boxH}" stroke="#37629e" stroke-width="2"/>`);
-    // strip points (jittered)
-    const drawPt = (v) => {
-      if (useLog && v <= 0) return;
-      const x = X(v).toFixed(1);
-      const y = (stripY + 4 + Math.random() * (stripH - 8)).toFixed(1);
-      const out = v < lo || v > hi;
-      p.push(`<circle cx="${x}" cy="${y}" r="${out ? 2.4 : 2}" fill="${out ? "#d9480f" : "#8aa0bd"}" opacity="${out ? 0.85 : 0.5}"/>`);
-    };
-    data.bulk.forEach(drawPt);
-    data.outliers.forEach(drawPt);
+    // strip: inlier sample (gray), then identity-carrying outliers (red)
+    const jitterY = () => (stripY + 4 + Math.random() * (stripH - 8)).toFixed(1);
+    data.bulk.forEach((v) => {
+      if ((useLog && v <= 0) || v < lo || v > hi) return;  // outliers drawn below
+      p.push(`<circle cx="${X(v).toFixed(1)}" cy="${jitterY()}" r="2" fill="#8aa0bd" opacity="0.45"/>`);
+    });
+    data.outliers.forEach((o) => {
+      if (useLog && o.value <= 0) return;
+      p.push(`<circle class="ol-pt" cx="${X(o.value).toFixed(1)}" cy="${jitterY()}" r="3" ` +
+        `fill="#d9480f" opacity="0.9" data-tip="${escapeAttr(o.tip)}" data-href="${escapeAttr(o.href)}"/>`);
+    });
     // axis
     const axisY = stripY + stripH + 6;
     p.push(`<line x1="${M.l}" y1="${axisY}" x2="${W - M.r}" y2="${axisY}" stroke="#bbb"/>`);
@@ -513,6 +553,29 @@ order by severity desc`;
   chartRow.append(chartBtn, logLabel);
   const chartBox = document.createElement("div");
   chartBox.className = "outliers-chart";
+  const chartSvg = document.createElement("div");
+  const chartTip = document.createElement("div");
+  chartTip.className = "outliers-tip"; chartTip.hidden = true;
+  chartBox.append(chartSvg, chartTip);
+
+  // Outlier-point tooltip + click-through, via delegation so it survives the
+  // innerHTML re-render when the chart or log scale changes.
+  const isPoint = (el) => el && el.classList && el.classList.contains("ol-pt");
+  chartBox.addEventListener("mouseover", (e) => {
+    if (isPoint(e.target)) { chartTip.textContent = e.target.dataset.tip || ""; chartTip.hidden = false; }
+  });
+  chartBox.addEventListener("mousemove", (e) => {
+    if (chartTip.hidden) return;
+    const r = chartBox.getBoundingClientRect();
+    let x = e.clientX - r.left + 12;
+    if (x + chartTip.offsetWidth > r.width) x = e.clientX - r.left - chartTip.offsetWidth - 12;
+    chartTip.style.left = Math.max(2, x) + "px";
+    chartTip.style.top = (e.clientY - r.top + 12) + "px";
+  });
+  chartBox.addEventListener("mouseout", (e) => { if (isPoint(e.target)) chartTip.hidden = true; });
+  chartBox.addEventListener("click", (e) => {
+    if (isPoint(e.target) && e.target.dataset.href) window.location.href = e.target.dataset.href;
+  });
 
   row.append(label, colSelect, methodSelect, statsBtn, rowsBtn, scanBtn);
   box.append(row, chartRow, message, chartBox);
@@ -594,12 +657,12 @@ order by severity desc`;
     try {
       lastChart = await fetchChartData(parent, colSelect.value, methodSelect.value);
       if (lastChart.forceLog) logToggle.checked = true;
-      renderChart(chartBox, lastChart, logToggle.checked);
+      renderChart(chartSvg, lastChart, logToggle.checked);
       say(`Chart for ${lastChart.col} (${lastChart.method}). Toggle log scale as needed.`);
     } catch (e) { say(e.message); } finally { chartBtn.disabled = false; }
   });
   logToggle.addEventListener("change", () => {
-    if (lastChart) renderChart(chartBox, lastChart, logToggle.checked);
+    if (lastChart) renderChart(chartSvg, lastChart, logToggle.checked);
   });
 
   scanBtn.addEventListener("click", async () => {

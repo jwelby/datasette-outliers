@@ -38,6 +38,13 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("vega", SCRIPT.lower())
         self.assertNotIn("cdn", SCRIPT.lower())
 
+    def test_chart_points_are_interactive(self):
+        # outlier points carry a tooltip and a click-through link
+        self.assertIn("data-tip", SCRIPT)
+        self.assertIn("data-href", SCRIPT)
+        self.assertIn("ol-pt", SCRIPT)
+        self.assertIn("window.location.href", SCRIPT)
+
     def test_column_dropdown_prepopulates(self):
         # loaded on page open (not only on click) and rebound to CodeMirror so
         # it refreshes as the query changes
