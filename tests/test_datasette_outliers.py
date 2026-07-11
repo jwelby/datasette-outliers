@@ -29,6 +29,13 @@ class ScriptTests(unittest.TestCase):
     def test_script_has_table_launcher(self):
         self.assertIn("Analyse this table for outliers", SCRIPT)
 
+    def test_column_dropdown_prepopulates(self):
+        # loaded on page open (not only on click) and rebound to CodeMirror so
+        # it refreshes as the query changes
+        self.assertIn("loadColumns(true)", SCRIPT)
+        self.assertIn("bindCodeMirror", SCRIPT)
+        self.assertNotIn("Open to load", SCRIPT)
+
     def test_enabled_on_editor_and_table_pages(self):
         self.assertEqual(SCRIPT, extra_body_script("database"))
         self.assertEqual(SCRIPT, extra_body_script("query"))

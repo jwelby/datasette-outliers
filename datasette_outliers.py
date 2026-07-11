@@ -354,7 +354,7 @@ order by severity desc`;
 
   const colSelect = document.createElement("select");
   const ph = document.createElement("option");
-  ph.value = ""; ph.textContent = "Open to load numeric columns…";
+  ph.value = ""; ph.textContent = "Loading columns…";
   colSelect.appendChild(ph);
 
   const methodSelect = document.createElement("select");
@@ -390,10 +390,18 @@ order by severity desc`;
   const controls = sqlForm.querySelector("p:last-of-type") || sqlForm;
   controls.insertAdjacentElement("afterend", box);
 
-  const loadColumns = async () => {
+  // Populate the column dropdown from the current query's numeric columns.
+  // `quiet` (used for the load-on-open and edit refreshes) suppresses status
+  // messages and leaves the dropdown untouched on error. A generation counter
+  // ensures a slow earlier fetch can't overwrite a newer one.
+  let loadGen = 0;
+  const loadColumns = async (quiet) => {
+    const gen = ++loadGen;
     try {
       const {columns, numeric} = await ensureColumns();
+      if (gen !== loadGen) return;
       const nums = columns.filter((_, i) => numeric[i]);
+      const prev = colSelect.value;
       colSelect.replaceChildren();
       const first = document.createElement("option");
       first.value = "";
@@ -404,16 +412,38 @@ order by severity desc`;
         o.value = col; o.textContent = col;
         colSelect.appendChild(o);
       });
-      say(`Found ${nums.length} numeric column(s).`);
-    } catch (e) { say(e.message); }
+      if (nums.includes(prev)) colSelect.value = prev;   // keep the user's choice
+      else if (nums.length === 1) colSelect.value = nums[0];  // unambiguous
+      if (!quiet) say(`Found ${nums.length} numeric column(s).`);
+    } catch (e) {
+      if (gen !== loadGen) return;
+      if (!quiet) say(e.message);
+      // quiet: leave the placeholder in place
+    }
   };
-  colSelect.addEventListener("mousedown", loadColumns);
-  colSelect.addEventListener("focus", loadColumns);
+  // Manual retry if the load-on-open failed; refresh (debounced) as you edit.
+  colSelect.addEventListener("focus", () => loadColumns(false));
+  let editTimer;
+  const onEdit = () => {
+    clearTimeout(editTimer);
+    editTimer = setTimeout(() => loadColumns(true), 400);
+  };
+  // CodeMirror may initialise after this script runs, so bind to it as soon as
+  // it appears (typing there doesn't fire the raw textarea's input event).
+  sqlEditor.addEventListener("input", onEdit);
+  let cmTries = 0;
+  const bindCodeMirror = () => {
+    const w = sqlEditor.nextElementSibling;
+    if (w && w.CodeMirror) { w.CodeMirror.on("change", onEdit); return; }
+    if (++cmTries <= 25) setTimeout(bindCodeMirror, 200);
+  };
+  bindCodeMirror();
+  loadColumns(true);   // pre-populate on page load
 
   const run = async (wantRows) => {
     const parent = currentParent();
     if (!parent) { say("The SQL editor is empty."); return; }
-    if (!colSelect.value) { await loadColumns(); say("Pick a numeric column, then try again."); return; }
+    if (!colSelect.value) { await loadColumns(true); say("Pick a numeric column, then try again."); return; }
     const col = colSelect.value;
     const {ctes, statsSelect, rowsSelect} = buildMethod(col, methodSelect.value);
     setSql(wrapCTE(parent, ctes, wantRows ? rowsSelect : statsSelect));
