@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datasette-outliers"
+version = "0.1.0"
+description = "Datasette plugin for finding statistical outliers in SQL query results"
+readme = "README.md"
+authors = [{name = "Julius Welby"}]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = [
+    "datasette",
+    "datasette-plugin",
+    "outliers",
+    "anomaly-detection",
+    "data-quality",
+    "statistics",
+    "iqr",
+    "z-score",
+]
+requires-python = ">=3.9"
+dependencies = [
+    "datasette",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Datasette",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+
+[project.urls]
+Homepage = "https://github.com/jwelby/datasette-outliers"
+Issues = "https://github.com/jwelby/datasette-outliers/issues"
+Source = "https://github.com/jwelby/datasette-outliers"
+
+[project.entry-points.datasette]
+outliers = "datasette_outliers"
+
+[tool.setuptools]
+py-modules = ["datasette_outliers"]

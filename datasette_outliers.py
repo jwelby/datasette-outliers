@@ -1,0 +1,449 @@
+"""datasette-outliers (prototype)
+
+Adds an "Outlier analysis" panel to the Datasette SQL query page.
+
+It takes whatever SQL is in the editor (a saved query you loaded, or something
+you just typed), wraps it as a CTE named `base`, and builds an analytical query
+that finds statistical outliers in a chosen numeric column of those results —
+either a summary (quartiles / fences / outlier count) or the actual outlier
+rows, ranked by how extreme they are.
+
+Methods
+  * IQR fences (1.5× / 3×)   — Tukey fences on the raw values
+  * IQR on log10             — Tukey fences on log10(value); for heavy-tailed
+                               positive data (counts, sizes) where raw fences
+                               flag most of the tail. Positive values only.
+  * MAD / modified z (3.5)   — robust: median ± k·MAD, unaffected by the very
+                               outliers it looks for
+  * Z-score (2σ / 3σ)        — mean ± k·stddev (classic, non-robust)
+
+Everything happens client-side by rewriting the SQL editor. Nothing is saved
+and the database is never modified. SQLite has no percentile/stddev functions,
+so quartiles come from a window-function nearest-rank and variance is computed
+as avg(v*v) - avg(v)^2. Requires SQLite >= 3.35 (WITH ... AS MATERIALIZED and
+the math functions ln/log10/pow/sqrt).
+"""
+
+from datasette import hookimpl
+
+
+SCRIPT = r"""
+(() => {
+  if (document.querySelector("style[data-outliers]")) return;
+  const sqlForm = document.querySelector("form.sql");
+  const sqlEditor = document.querySelector("textarea#sql-editor");
+
+  const style = document.createElement("style");
+  style.setAttribute("data-outliers", "1");
+  style.textContent = `
+    .outliers-box {
+      background: #fff4f0; border: 1px solid #f3d3c6; border-radius: 3px;
+      box-sizing: border-box; margin: 0.75rem 0 1rem;
+      max-width: min(100%, 52rem); padding: 0.55rem 0.7rem 0.7rem;
+    }
+    .outliers-box h3 { font-size: 1rem; margin: 0 0 0.15rem; }
+    .outliers-box p.outliers-hint { color: #555; font-size: 0.85rem; margin: 0 0 0.55rem; }
+    .outliers-row { align-items: center; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    .outliers-row label { font-size: 0.85rem; font-weight: bold; }
+    .outliers-row button {
+      appearance: none; -webkit-appearance: none;
+      background: #d9480f; border: 1px solid #d9480f; border-radius: 3px;
+      color: #fff; cursor: pointer; font: inherit; padding: 5px 10px;
+    }
+    .outliers-row button.secondary { background: #e9e9e9; border-color: #d4d4d4; color: #222; }
+    .outliers-row button:hover { filter: brightness(0.95); }
+    .outliers-row select {
+      border: 1px solid #ccc; border-radius: 3px; font: inherit;
+      max-width: 20rem; padding: 4px 6px;
+    }
+    .outliers-message {
+      color: #555; flex-basis: 100%; font-size: 0.85rem; margin: 0.45rem 0 0; min-height: 1.1em;
+    }
+    .outliers-launcher { margin: 0.5rem 0 0.75rem; }
+    .outliers-launcher a {
+      background: #fff4f0; border: 1px solid #f3d3c6; border-radius: 3px;
+      color: #d9480f; display: inline-block; font-size: 0.9rem;
+      padding: 5px 10px; text-decoration: none;
+    }
+    .outliers-launcher a:hover { filter: brightness(0.97); text-decoration: underline; }
+  `;
+  document.head.appendChild(style);
+
+  // --- editor read/write (CodeMirror-aware) ---
+  const getSql = () => {
+    const w = sqlEditor.nextElementSibling;
+    return w && w.CodeMirror ? w.CodeMirror.getValue() : sqlEditor.value;
+  };
+  const setSql = (sql) => {
+    const w = sqlEditor.nextElementSibling;
+    if (w && w.CodeMirror) { w.CodeMirror.setValue(sql); w.CodeMirror.focus(); return; }
+    sqlEditor.value = sql; sqlEditor.focus();
+  };
+
+  const quoteIdent = (n) => `"${String(n).replaceAll('"', '""')}"`;
+  const quoteLiteral = (v) => `'${String(v).replaceAll("'", "''")}'`;
+  const cleanParent = (sql) => sql.replace(/;\s*$/, "").trim();
+
+  // A plain table page (/db/table) has no SQL editor to attach to. Add a
+  // launcher that opens the SQL page seeded with `select * from <table>`, so
+  // the tool is reachable from any table, not only the SQL page.
+  if (!sqlForm || !sqlEditor) {
+    const parts = location.pathname.split("/").filter(Boolean);
+    if (parts.length === 2) {
+      const db = parts[0];
+      const table = decodeURIComponent(parts[1]);
+      const href = `/${db}?sql=` + encodeURIComponent(`select * from ${quoteIdent(table)}`);
+      const launcher = document.createElement("div");
+      launcher.className = "outliers-launcher";
+      const a = document.createElement("a");
+      a.href = href;
+      a.textContent = "🔍 Analyse this table for outliers";
+      launcher.appendChild(a);
+      const h1 = document.querySelector("h1");
+      if (h1) h1.insertAdjacentElement("afterend", launcher);
+      else document.body.prepend(launcher);
+    }
+    return;
+  }
+  const indentSql = (sql) =>
+    sql.split("\n").map((l) => (l ? "  " + l : l)).join("\n");
+  const wrap = (parent, outer) => `with base as (\n${indentSql(parent)}\n)\n${outer}`;
+  const wrapCTE = (parent, ctes, finalSelect) =>
+    `with base as materialized (\n${indentSql(parent)}\n),\n${ctes}\n${finalSelect}`;
+
+  // Recover the original parent query from one of our generated analyses, so
+  // repeated clicks (or clicking again after Run reloads the page) always wrap
+  // the real parent instead of nesting `with base as (...)` inside itself.
+  const unwrapParent = (sql) => {
+    const s = sql.trimStart();
+    const head = "with base as materialized (";
+    if (!s.toLowerCase().startsWith(head)) return null;
+    let depth = 0, open = s.indexOf("(", head.length - 1), i = open;
+    for (; i < s.length; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")" && --depth === 0) break;
+    }
+    if (depth !== 0) return null;
+    return s.slice(open + 1, i)
+      .replace(/^\n/, "").replace(/\n\s*$/, "")
+      .split("\n").map((l) => (l.startsWith("  ") ? l.slice(2) : l)).join("\n")
+      .trim();
+  };
+  // The effective parent: unwrap our own output if present, else the editor.
+  const currentParent = () => unwrapParent(getSql()) || cleanParent(getSql());
+
+  const databasePath = window.location.pathname;
+  const jsonUrl = (sql) => {
+    const url = new URL(databasePath + ".json", window.location.origin);
+    url.searchParams.set("sql", sql);
+    url.searchParams.set("_shape", "arrays");
+    return url.pathname + url.search;
+  };
+  const fetchSample = async (parent, limit) => {
+    const probe = wrap(parent, `select * from base limit ${limit}`);
+    const res = await fetch(jsonUrl(probe), {
+      credentials: "same-origin", headers: {Accept: "application/json"},
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      throw new Error((data && data.error) || "Could not read parent results");
+    }
+    return {columns: data.columns || [], rows: data.rows || []};
+  };
+
+  const numericRe = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+  const isNumericLike = (rows, i) => {
+    let seen = false;
+    for (const row of rows) {
+      const v = row[i];
+      if (v === null || v === undefined) continue;
+      if (typeof v === "number") { seen = true; continue; }
+      if (typeof v === "string" && numericRe.test(v.trim())) { seen = true; continue; }
+      return false;
+    }
+    return seen;
+  };
+
+  let cache = null, cacheFor = null;
+  const ensureColumns = async () => {
+    const parent = currentParent();
+    if (!parent) throw new Error("The SQL editor is empty.");
+    if (cacheFor === parent && cache) return {parent, ...cache};
+    const {columns, rows} = await fetchSample(parent, 500);
+    const numeric = columns.map((_, i) => isNumericLike(rows, i));
+    cache = {columns, numeric}; cacheFor = parent;
+    return {parent, columns, numeric};
+  };
+
+  const numGuard = (col, prefix) => {
+    const c = (prefix || "") + quoteIdent(col);
+    return (
+      `(${c} is not null and (typeof(${c}) in ('integer','real') or ` +
+      `(typeof(${c})='text' and trim(${c})<>'' and trim(${c}) not glob '*[^0-9.eE+-]*')))`
+    );
+  };
+
+  // ---- method builders: each returns {ctes, statsSelect, rowsSelect} ----
+  const nearestRank = (p, nv) => `cast(round(${p}*((${nv || "n"})-1)) as int)+1`;
+
+  const IQR = (col, mult, log) => {
+    const c = quoteIdent(col);
+    const vexpr = (ref) => (log ? `log10(cast(${ref} as real))` : `cast(${ref} as real)`);
+    const pos = (ref) => (log ? ` and cast(${ref} as real) > 0` : "");
+    const disp = (x) => (log ? `pow(10, ${x})` : x);
+    const vb = vexpr("base." + c);
+    const ctes =
+`vals as materialized (select ${vexpr(c)} as v from base where ${numGuard(col)}${pos(c)}),
+ordered as (select v, row_number() over (order by v) as rn, count(*) over () as n from vals),
+quart as (
+  select
+    max(case when rn = ${nearestRank("0.25")} then v end) as q1,
+    max(case when rn = ${nearestRank("0.50")} then v end) as median,
+    max(case when rn = ${nearestRank("0.75")} then v end) as q3,
+    min(v) as min_v, max(v) as max_v, count(*) as n
+  from ordered
+),
+fences as (
+  select *, (q3-q1) as iqr,
+    q1 - ${mult}*(q3-q1) as lower_fence,
+    q3 + ${mult}*(q3-q1) as upper_fence
+  from quart
+)`;
+    const statsSelect =
+`select ${quoteLiteral(col)} as column_name, n,
+  round(${disp("min_v")},2) as min, round(${disp("q1")},2) as q1,
+  round(${disp("median")},2) as median, round(${disp("q3")},2) as q3,
+  round(${disp("max_v")},2) as max,
+  round(${disp("lower_fence")},2) as lower_fence,
+  round(${disp("upper_fence")},2) as upper_fence,
+  (select count(*) from vals where v < lower_fence or v > upper_fence) as outliers,
+  round(100.0 * (select count(*) from vals where v < lower_fence or v > upper_fence) / n, 2) as outlier_pct
+from fences`;
+    const score = log ? "log_iqrs_beyond_fence" : "iqrs_beyond_fence";
+    const rowsSelect =
+`select base.*,
+  round(${disp("f.lower_fence")},2) as lower_fence, round(${disp("f.upper_fence")},2) as upper_fence,
+  round((case when ${vb} > f.upper_fence then ${vb} - f.upper_fence
+              else f.lower_fence - ${vb} end) / nullif(f.iqr,0), 2) as ${score}
+from base cross join fences f
+where ${numGuard(col, "base.")}${pos("base." + c)}
+  and (${vb} < f.lower_fence or ${vb} > f.upper_fence)
+order by ${score} desc
+limit 200`;
+    return {ctes, statsSelect, rowsSelect};
+  };
+
+  const MAD = (col) => {
+    const c = quoteIdent(col);
+    const K = "(3.5/0.6745)";
+    const ctes =
+`vals as materialized (select cast(${c} as real) as v from base where ${numGuard(col)}),
+med as (select v as median from
+  (select v, row_number() over (order by v) as rn, count(*) over () as n from vals)
+  where rn = ${nearestRank("0.50")}),
+dev as materialized (select abs(v - (select median from med)) as d from vals),
+madc as (select d as mad from
+  (select d, row_number() over (order by d) as rn, count(*) over () as n from dev)
+  where rn = ${nearestRank("0.50")}),
+params as (select (select median from med) as median, (select mad from madc) as mad)`;
+    const statsSelect =
+`select ${quoteLiteral(col)} as column_name, (select count(*) from vals) as n, round(median,2) as median, round(mad,2) as mad,
+  round(median - ${K}*mad,2) as lower_fence, round(median + ${K}*mad,2) as upper_fence,
+  (select count(*) from vals where abs(v-median) > ${K}*mad) as outliers,
+  round(100.0 * (select count(*) from vals where abs(v-median) > ${K}*mad) / (select count(*) from vals), 2) as outlier_pct
+from params`;
+    const rowsSelect =
+`select base.*, round(p.median,2) as median, round(p.mad,2) as mad,
+  round(0.6745*(cast(base.${c} as real) - p.median) / nullif(p.mad,0), 2) as modified_z
+from base cross join params p
+where ${numGuard(col, "base.")} and abs(cast(base.${c} as real) - p.median) > ${K}*p.mad
+order by abs(cast(base.${c} as real) - p.median) desc
+limit 200`;
+    return {ctes, statsSelect, rowsSelect};
+  };
+
+  const Z = (col, k) => {
+    const c = quoteIdent(col);
+    const ctes =
+`vals as materialized (select cast(${c} as real) as v from base where ${numGuard(col)}),
+stats as (select avg(v) as mean, avg(v*v) - avg(v)*avg(v) as variance,
+  count(*) as n, min(v) as min_v, max(v) as max_v from vals)`;
+    const statsSelect =
+`select ${quoteLiteral(col)} as column_name, n, min_v as min, round(mean,2) as mean, round(sqrt(variance),2) as stddev,
+  round(mean - ${k}*sqrt(variance),2) as lower_fence,
+  round(mean + ${k}*sqrt(variance),2) as upper_fence, max_v as max,
+  (select count(*) from vals where (v-mean)*(v-mean) > ${k * k}*variance) as outliers,
+  round(100.0 * (select count(*) from vals where (v-mean)*(v-mean) > ${k * k}*variance) / n, 2) as outlier_pct
+from stats`;
+    const rowsSelect =
+`select base.*, round(s.mean,2) as mean, round(sqrt(s.variance),2) as stddev,
+  round((cast(base.${c} as real) - s.mean) / nullif(sqrt(s.variance),0), 2) as z_score
+from base cross join stats s
+where ${numGuard(col, "base.")}
+  and (cast(base.${c} as real) - s.mean)*(cast(base.${c} as real) - s.mean) > ${k * k}*s.variance
+order by abs(cast(base.${c} as real) - s.mean) desc
+limit 200`;
+    return {ctes, statsSelect, rowsSelect};
+  };
+
+  // Data-quality scan: one row per numeric column, ranked by how far the
+  // most extreme value sits beyond its IQR fence (severity). Uses raw IQR
+  // (not log) because the point is to surface garbage in the tail.
+  const scanColBlock = (col) => {
+    const c = quoteIdent(col);
+    return (
+`select ${quoteLiteral(col)} as column_name,
+  max(nn) as n,
+  max(case when rn = ${nearestRank("0.25", "nn")} then v end) as q1,
+  max(case when rn = ${nearestRank("0.50", "nn")} then v end) as median,
+  max(case when rn = ${nearestRank("0.75", "nn")} then v end) as q3,
+  min(v) as min_value, max(v) as max_value
+from (
+  select cast(${c} as real) as v,
+    row_number() over (order by cast(${c} as real)) as rn,
+    count(*) over () as nn
+  from base where ${numGuard(col)}
+)`
+    );
+  };
+  const buildScan = (columns, numeric) => {
+    const nums = columns.filter((_, i) => numeric[i]);
+    if (!nums.length) return null;
+    const ctes = "col_stats as (\n" + nums.map(scanColBlock).join("\n  union all\n") + "\n)";
+    const finalSelect =
+`select column_name, n,
+  round(min_value,2) as min, round(q1,2) as q1, round(median,2) as median,
+  round(q3,2) as q3, round(max_value,2) as max,
+  round(q3 + 1.5*(q3-q1),2) as upper_fence,
+  round((max_value - (q3 + 1.5*(q3-q1))) / nullif(q3-q1,0), 2) as max_iqrs_beyond,
+  round(max(
+    coalesce((max_value - (q3 + 1.5*(q3-q1))) / nullif(q3-q1,0), 0.0),
+    coalesce(((q1 - 1.5*(q3-q1)) - min_value) / nullif(q3-q1,0), 0.0),
+    0.0), 2) as severity
+from col_stats
+where n is not null
+order by severity desc`;
+    return {ctes, finalSelect, count: nums.length};
+  };
+
+  const buildMethod = (col, value) => {
+    const [kind, p] = value.split(":");
+    const param = Number(p);
+    if (kind === "iqr") return IQR(col, param, false);
+    if (kind === "logiqr") return IQR(col, param, true);
+    if (kind === "mad") return MAD(col);
+    return Z(col, param);
+  };
+
+  // ---- UI ----
+  const box = document.createElement("div");
+  box.className = "outliers-box";
+  const h = document.createElement("h3");
+  h.textContent = "Outlier analysis";
+  const hint = document.createElement("p");
+  hint.className = "outliers-hint";
+  hint.innerHTML =
+    "Find statistical outliers in a numeric column of the query results above. " +
+    "Builds SQL you can review, then press Datasette's Run button.";
+  box.append(h, hint);
+
+  const row = document.createElement("div");
+  row.className = "outliers-row";
+  const label = document.createElement("label");
+  label.textContent = "Column:";
+
+  const colSelect = document.createElement("select");
+  const ph = document.createElement("option");
+  ph.value = ""; ph.textContent = "Open to load numeric columns…";
+  colSelect.appendChild(ph);
+
+  const methodSelect = document.createElement("select");
+  [
+    ["iqr:1.5", "IQR fences (1.5×)"],
+    ["iqr:3", "IQR fences (3× extreme)"],
+    ["logiqr:1.5", "IQR on log10 (skewed data)"],
+    ["mad:3.5", "MAD / modified z (robust)"],
+    ["z:2", "Z-score (2σ)"],
+    ["z:3", "Z-score (3σ)"],
+  ].forEach(([v, t]) => {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = t;
+    methodSelect.appendChild(o);
+  });
+
+  const statsBtn = document.createElement("button");
+  statsBtn.type = "button"; statsBtn.textContent = "Outlier stats";
+  const rowsBtn = document.createElement("button");
+  rowsBtn.type = "button"; rowsBtn.className = "secondary"; rowsBtn.textContent = "Show outlier rows";
+
+  const scanBtn = document.createElement("button");
+  scanBtn.type = "button"; scanBtn.className = "secondary";
+  scanBtn.textContent = "Scan all numeric columns";
+  scanBtn.title = "Rank every numeric column by how extreme its worst value is (IQR fences)";
+
+  const message = document.createElement("p");
+  message.className = "outliers-message";
+  const say = (t) => { message.textContent = t; };
+
+  row.append(label, colSelect, methodSelect, statsBtn, rowsBtn, scanBtn);
+  box.append(row, message);
+  const controls = sqlForm.querySelector("p:last-of-type") || sqlForm;
+  controls.insertAdjacentElement("afterend", box);
+
+  const loadColumns = async () => {
+    try {
+      const {columns, numeric} = await ensureColumns();
+      const nums = columns.filter((_, i) => numeric[i]);
+      colSelect.replaceChildren();
+      const first = document.createElement("option");
+      first.value = "";
+      first.textContent = nums.length ? "Choose a numeric column…" : "No numeric columns found";
+      colSelect.appendChild(first);
+      nums.forEach((col) => {
+        const o = document.createElement("option");
+        o.value = col; o.textContent = col;
+        colSelect.appendChild(o);
+      });
+      say(`Found ${nums.length} numeric column(s).`);
+    } catch (e) { say(e.message); }
+  };
+  colSelect.addEventListener("mousedown", loadColumns);
+  colSelect.addEventListener("focus", loadColumns);
+
+  const run = async (wantRows) => {
+    const parent = currentParent();
+    if (!parent) { say("The SQL editor is empty."); return; }
+    if (!colSelect.value) { await loadColumns(); say("Pick a numeric column, then try again."); return; }
+    const col = colSelect.value;
+    const {ctes, statsSelect, rowsSelect} = buildMethod(col, methodSelect.value);
+    setSql(wrapCTE(parent, ctes, wantRows ? rowsSelect : statsSelect));
+    const label = methodSelect.options[methodSelect.selectedIndex].textContent;
+    say(wantRows
+      ? `Outlier rows for ${col} — ${label}, most extreme first, top 200. Press Run.`
+      : `Outlier stats for ${col} — ${label}. Press Run.`);
+  };
+  statsBtn.addEventListener("click", () => run(false));
+  rowsBtn.addEventListener("click", () => run(true));
+
+  scanBtn.addEventListener("click", async () => {
+    say("Reading columns and inferring types…");
+    scanBtn.disabled = true;
+    try {
+      const {parent, columns, numeric} = await ensureColumns();
+      const built = buildScan(columns, numeric);
+      if (!built) { say("No numeric columns found to scan."); return; }
+      setSql(wrapCTE(parent, built.ctes, built.finalSelect));
+      say(`Scanning ${built.count} numeric column(s), worst offenders first. Press Run.`);
+    } catch (e) { say(e.message); } finally { scanBtn.disabled = false; }
+  });
+})();
+"""
+
+
+@hookimpl
+def extra_body_script(view_name):
+    # database/query pages render the SQL editor (full panel); table pages get
+    # a launcher link into the SQL page. The script picks the right one.
+    if view_name not in {"database", "query", "table"}:
+        return None
+    return SCRIPT
