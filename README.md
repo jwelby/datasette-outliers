@@ -31,16 +31,10 @@ never modified.
 
 ## Installation
 
-Install the plugin in the same environment as Datasette:
+Install it into the same environment as Datasette:
 
 ```bash
 datasette install datasette-outliers
-```
-
-For local development from this checkout:
-
-```bash
-pip install -e . --no-build-isolation
 ```
 
 ## Usage
@@ -168,3 +162,18 @@ though later steps reference it repeatedly.
   and label column heuristically (names matching `id`/`_id`/`lsid` and
   `label`/`name`/`title`); if the query has no such columns the tooltip falls
   back to the value and score alone.
+
+## For developers
+
+Clone this repository and install your local copy in editable mode, so your
+edits take effect without reinstalling:
+
+```bash
+pip install -e . --no-build-isolation
+```
+
+Run the tests:
+
+```bash
+python -m unittest discover
+```
